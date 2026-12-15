@@ -74,6 +74,11 @@ struct RuntimeConfig
   std::optional<std::string> window_title;
   // Boot straight into a savestate instead of from the title screen.
   std::optional<std::filesystem::path> load_state_path;
+  // Play a FIFO log (.dff) through Dolphin's FifoPlayer (looping) instead of
+  // booting the game, and dump every presented XFB at 1x to
+  // <user>/Dump/Frames/framedump_<n>.png, with fifo_frames.txt mapping each
+  // image to the log frame being played.
+  std::optional<std::filesystem::path> fifo_playback_path;
   AutomationSettings automation;
 };
 

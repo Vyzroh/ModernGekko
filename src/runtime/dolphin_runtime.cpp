@@ -2,6 +2,7 @@
 
 #include "AudioCommon/AudioCommon.h"
 #include "Common/Config/Config.h"
+#include "Common/FileUtil.h"
 #include "Common/HookableEvent.h"
 #include "Common/StringUtil.h"
 #include "Core/Boot/Boot.h"
@@ -48,6 +49,7 @@
 #include <stop_token>
 #include <memory>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 namespace {
@@ -561,7 +563,74 @@ struct Runtime::Impl {
   Common::EventHook present_hook;
   bool automation_registered = false;
   std::jthread automation_thread;
+  std::unique_ptr<std::ofstream> fifo_frames_log;
+  Common::EventHook fifo_present_hook;
 };
+
+namespace {
+// Reference frames for renderer comparison: play a .dff in Dolphin's
+// FifoPlayer and dump every presented XFB as a PNG at 1x. ImmediateXFB makes
+// each XFB copy present (and dump) at once, so image n is the n-th XFB copy
+// played. fifo_frames.txt records, per image, the log frame (1-based, as in
+// <log>.dff.counts.txt) the player had started when it was presented.
+std::atomic<std::uint32_t> s_fifo_frame{0};
+std::atomic<std::uint32_t> s_fifo_pass{0};
+
+template <typename T>
+void SetFifoReferenceConfig(const Config::Info<T> &info,
+                            const std::type_identity_t<T> &value) {
+  Config::SetBase(info, value);
+  if (Config::GetLayer(Config::LayerType::CurrentRun))
+    Config::SetCurrent(info, value);
+}
+
+template <typename ImplT> void StartFifoReferenceDump(ImplT &impl) {
+  SetFifoReferenceConfig(Config::MAIN_CPU_THREAD, false);
+  SetFifoReferenceConfig(Config::MAIN_FIFOPLAYER_LOOP_REPLAY, true);
+  SetFifoReferenceConfig(Config::MAIN_FIFOPLAYER_EARLY_MEMORY_UPDATES, false);
+  SetFifoReferenceConfig(Config::GFX_EFB_SCALE, 1);
+  SetFifoReferenceConfig(Config::GFX_MSAA, 1u);
+  SetFifoReferenceConfig(Config::GFX_SSAA, false);
+  SetFifoReferenceConfig(Config::GFX_ENHANCE_MAX_ANISOTROPY,
+                         AnisotropicFilteringMode::Default);
+  SetFifoReferenceConfig(Config::GFX_ENHANCE_FORCE_TEXTURE_FILTERING,
+                         TextureFilteringMode::Default);
+  SetFifoReferenceConfig(Config::GFX_WIDESCREEN_HACK, false);
+  SetFifoReferenceConfig(Config::GFX_VSYNC, false);
+  SetFifoReferenceConfig(Config::GFX_HACK_IMMEDIATE_XFB, true);
+  SetFifoReferenceConfig(Config::GFX_HACK_CAP_IMMEDIATE_XFB, false);
+  SetFifoReferenceConfig(Config::GFX_DUMP_FRAMES_AS_IMAGES, true);
+  SetFifoReferenceConfig(Config::GFX_FRAME_DUMPS_RESOLUTION_TYPE,
+                         FrameDumpResolutionType::XFBRawResolution);
+  SetFifoReferenceConfig(Config::MAIN_MOVIE_DUMP_FRAMES_SILENT, true);
+  SetFifoReferenceConfig(Config::MAIN_MOVIE_DUMP_FRAMES, true);
+
+  const std::string dir = File::GetUserPath(D_DUMPFRAMES_IDX);
+  File::CreateFullPath(dir);
+  impl.fifo_frames_log =
+      std::make_unique<std::ofstream>(dir + "fifo_frames.txt", std::ios::trunc);
+  s_fifo_frame = 0;
+  s_fifo_pass = 0;
+  Core::System::GetInstance().GetFifoPlayer().SetFrameWrittenCallback([] {
+    // Called before the player writes frame GetCurrentFrameNum().
+    const u32 frame =
+        Core::System::GetInstance().GetFifoPlayer().GetCurrentFrameNum();
+    if (frame == 0 && s_fifo_frame.load(std::memory_order_relaxed) != 0)
+      s_fifo_pass.fetch_add(1, std::memory_order_relaxed);
+    s_fifo_frame.store(frame + 1, std::memory_order_relaxed);
+  });
+  auto *log = impl.fifo_frames_log.get();
+  impl.fifo_present_hook = GetVideoEvents().after_present_event.Register(
+      [log, image = std::uint64_t{0}](const PresentInfo &info) mutable {
+        ++image;
+        *log << "image framedump_" << image << ".png frame "
+             << s_fifo_frame.load(std::memory_order_relaxed) << " pass "
+             << s_fifo_pass.load(std::memory_order_relaxed) << " reason "
+             << static_cast<int>(info.reason) << " present "
+             << info.present_count << std::endl;
+      });
+}
+} // namespace
 
 namespace detail {
 void SetExternalUICommon(bool external) {
@@ -746,11 +815,17 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
     recomp_source = StaticRecompModuleSource::Attached(
         reinterpret_cast<const StaticRecompModuleDesc *>(
             impl->config.module.descriptor));
-  recomp_source.host_call = &ModManager::HostCall;
-  recomp_source.host_call_contains = &ModManager::HostCallContains;
-  recomp_source.host_call_range_contains =
-      &ModManager::HostCallRangeContains;
-  recomp_source.host_call_user = impl->mods.get();
+  // With no mods loaded nothing can intercept guest code, so leave the host
+  // call handler unset: the core then skips its per-dispatch address lookups,
+  // and modules lifted with direct cross-chunk calls may take them.
+  if (!impl->mods->Empty())
+  {
+    recomp_source.host_call = &ModManager::HostCall;
+    recomp_source.host_call_contains = &ModManager::HostCallContains;
+    recomp_source.host_call_range_contains =
+        &ModManager::HostCallRangeContains;
+    recomp_source.host_call_user = impl->mods.get();
+  }
   jit.SetStaticRecompModuleSource(std::move(recomp_source));
 
   s_runtime_active = true;
@@ -804,7 +879,10 @@ RuntimeRunResult Runtime::Run() {
   std::unique_ptr<BootParameters> boot;
   {
     std::lock_guard lock(s_runtime_mutex);
-    if (s_boot_session_data)
+    if (m_impl->config.fifo_playback_path)
+      boot = BootParameters::GenerateFromFile(
+          PathToString(*m_impl->config.fifo_playback_path));
+    else if (s_boot_session_data)
       boot = BootParameters::GenerateFromFile(
           PathToString(m_impl->metadata.main_dol), std::move(*s_boot_session_data));
     else if (m_impl->config.load_state_path)
@@ -823,6 +901,8 @@ RuntimeRunResult Runtime::Run() {
             RuntimeError{RuntimeErrorCode::BootFailed,
                          "Dolphin rejected the extracted disc"}};
   }
+  if (m_impl->config.fifo_playback_path)
+    StartFifoReferenceDump(*m_impl);
   m_impl->state_hook =
       Core::AddOnStateChangedCallback([this](Core::State state) {
         if (state == Core::State::Uninitialized && m_impl->platform)
@@ -867,6 +947,8 @@ RuntimeRunResult Runtime::Run() {
   StopAutomation();
   Core::Stop(Core::System::GetInstance());
   Core::Shutdown(Core::System::GetInstance());
+  m_impl->fifo_present_hook = {};
+  m_impl->fifo_frames_log.reset();
   m_impl->booted = false;
   m_impl->running = false;
   if (const std::string &stop = StaticRecompStopMessage(); !stop.empty())
