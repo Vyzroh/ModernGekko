@@ -1,5 +1,18 @@
 # ModernGekko
 
+## About this fork
+
+This is Vyzroh's fork of [ExpansionPak/ModernGekko](https://github.com/ExpansionPak/ModernGekko), used by the [Super Mario Galaxy 2 recomp](https://github.com/Vyzroh/smg2-recomp). Its changes are on the `smg2-native` branch. They differ from upstream in these ways:
+
+- **Dolphin comes from a fork.** `vendor/dolphin` points at [Vyzroh/RecompCore](https://github.com/Vyzroh/RecompCore) (`smg2-native`), which carries the emulator-free CPU core. See that repository's README for its changes.
+- **Missing native code stops the game.** A run that reaches code the native module lacks returns `MissingNativeCode` with the stop message, instead of emulating that code.
+- **No host-call handler without mods.** When no mods are loaded, the static-recomp core gets no host-call handler. This skips an address lookup on every dispatch and lets modules use direct calls between chunks. With mods loaded nothing changes.
+- **Automation additions** (`--automation-dir`):
+  - `command=fifo_record`, with `path=` and `frames=1..36000`, saves a Dolphin FIFO log. It also saves `<path>.counts.txt` with Dolphin's per-frame primitive, vertex, vertex byte and EFB copy counts.
+  - Pad fields `wii_shake=` and `nunchuk_shake=`, from 0 to 1, shake the Wii Remote or Nunchuk.
+- **FIFO playback.** `RuntimeConfig::fifo_playback_path` plays a `.dff` through Dolphin's FifoPlayer at 1x and saves one image per log frame. `Dump/Frames/fifo_frames.txt` maps each image to its log frame. These images are the reference for the native renderer.
+
+
 A runtime for GameCube/Wii recomps.
 
 ## Code mods
