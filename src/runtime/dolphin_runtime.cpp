@@ -9,6 +9,9 @@
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
+#include "Core/FifoPlayer/FifoDataFile.h"
+#include "Core/FifoPlayer/FifoPlayer.h"
+#include "Core/FifoPlayer/FifoRecorder.h"
 #include "Core/HW/GBACore.h"
 #include "Core/HW/Memmap.h"
 #include "Core/Host.h"
@@ -43,6 +46,7 @@
 #include <fmt/format.h>
 #include <mutex>
 #include <stop_token>
+#include <memory>
 #include <thread>
 #include <utility>
 
@@ -335,6 +339,47 @@ std::optional<RuntimeError> ApplyAutomationCommand(Runtime& runtime,
   case automation::CommandType::Screenshot:
     SaveAutomationScreenshot(NormalizeScreenshotPath(command.path));
     break;
+  case automation::CommandType::FifoRecord:
+  {
+    if (Core::GetState(system) != Core::State::Running)
+    {
+      return RuntimeError{RuntimeErrorCode::InvalidState,
+                          "fifo_record requires a running emulated core"};
+    }
+    auto& recorder = system.GetFifoRecorder();
+    // The recorder calls back from the video thread; keep the flag alive past
+    // an early return.
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    recorder.StartRecording(static_cast<s32>(command.frames),
+                            [done] { done->store(true, std::memory_order_release); });
+    while (!done->load(std::memory_order_acquire) && !stop_token.stop_requested())
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (!done->load(std::memory_order_acquire))
+    {
+      recorder.StopRecording();
+      return RuntimeError{RuntimeErrorCode::InvalidState, "fifo_record stopped before it finished"};
+    }
+    if (!command.path.parent_path().empty())
+      std::filesystem::create_directories(command.path.parent_path());
+    FifoDataFile* file = recorder.GetRecordedFile();
+    if (!file || !file->Save(command.path.string()))
+    {
+      return RuntimeError{RuntimeErrorCode::InitializationFailed,
+                          "fifo_record could not save " + command.path.string()};
+    }
+    // Per-frame reference counts from Dolphin's own decoder, next to the log.
+    {
+      std::ofstream counts(command.path.string() + ".counts.txt");
+      const auto frames = CountFifoFramePrimitives(file);
+      for (std::size_t i = 0; i < frames.size(); ++i)
+      {
+        counts << "frame " << (i + 1) << " primitives " << frames[i].primitives << " vertices "
+               << frames[i].vertices << " vertex_bytes " << frames[i].vertex_bytes
+               << " efb_copies " << frames[i].efb_copies << '\n';
+      }
+    }
+    break;
+  }
   case automation::CommandType::ReadMemory:
     if (auto error = ReadAutomationMemory(command.path, command.address, command.size))
       return error;
@@ -360,6 +405,7 @@ bool AutomationCommandNeedsReadyCore(automation::CommandType type)
   case automation::CommandType::SaveState:
   case automation::CommandType::LoadState:
   case automation::CommandType::Screenshot:
+  case automation::CommandType::FifoRecord:
   case automation::CommandType::ReadMemory:
   case automation::CommandType::WriteMemory:
   case automation::CommandType::PadFrames:
@@ -823,6 +869,9 @@ RuntimeRunResult Runtime::Run() {
   Core::Shutdown(Core::System::GetInstance());
   m_impl->booted = false;
   m_impl->running = false;
+  if (const std::string &stop = StaticRecompStopMessage(); !stop.empty())
+    return {RuntimeExitReason::Stopped,
+            RuntimeError{RuntimeErrorCode::MissingNativeCode, stop}};
   return {};
 }
 

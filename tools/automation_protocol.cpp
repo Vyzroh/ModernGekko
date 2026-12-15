@@ -58,10 +58,12 @@ constexpr std::array kPadFields = {
     PadField{"wii_dpad_right", ControlID::WIIMOTE_DPAD_RIGHT, 0.0, 1.0},
     PadField{"wii_ir_x", ControlID::WIIMOTE_IR_X, -1.0, 1.0},
     PadField{"wii_ir_y", ControlID::WIIMOTE_IR_Y, -1.0, 1.0},
+    PadField{"wii_shake", ControlID::WIIMOTE_SHAKE, 0.0, 1.0},
     PadField{"nunchuk_c", ControlID::NUNCHUK_C_BUTTON, 0.0, 1.0},
     PadField{"nunchuk_z", ControlID::NUNCHUK_Z_BUTTON, 0.0, 1.0},
     PadField{"nunchuk_x", ControlID::NUNCHUK_STICK_X, -1.0, 1.0},
     PadField{"nunchuk_y", ControlID::NUNCHUK_STICK_Y, -1.0, 1.0},
+    PadField{"nunchuk_shake", ControlID::NUNCHUK_SHAKE, 0.0, 1.0},
 };
 
 std::string Trim(std::string_view value)
@@ -169,6 +171,8 @@ std::optional<CommandType> ParseCommandType(std::string_view value)
     return CommandType::LoadState;
   if (text == "screenshot")
     return CommandType::Screenshot;
+  if (text == "fifo_record")
+    return CommandType::FifoRecord;
   if (text == "read_memory")
     return CommandType::ReadMemory;
   if (text == "write_memory")
@@ -489,6 +493,25 @@ bool ParseCommandFile(const std::filesystem::path& path, Command* command, std::
       return false;
     }
     parsed.path = Trim(path_it->second);
+    break;
+  }
+  case CommandType::FifoRecord:
+  {
+    // fifo_record path=<file.dff> frames=<1..36000>: record that many GPU
+    // frames into a Dolphin FIFO log for offline renderer comparison.
+    const auto path_it = values.find("path");
+    const auto frames_it = values.find("frames");
+    const auto frames =
+        frames_it == values.end() ? std::nullopt : ParseUnsigned(frames_it->second);
+    if (path_it == values.end() || Trim(path_it->second).empty() || !frames || *frames == 0 ||
+        *frames > 36000)
+    {
+      if (error)
+        *error = "fifo_record requires path=<file> and frames=1..36000";
+      return false;
+    }
+    parsed.path = Trim(path_it->second);
+    parsed.frames = *frames;
     break;
   }
   case CommandType::ReadMemory:

@@ -87,6 +87,7 @@ enum class RuntimeErrorCode
   InitializationFailed,
   BootFailed,
   InvalidState,
+  MissingNativeCode,
 };
 
 struct RuntimeError
